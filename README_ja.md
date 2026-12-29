@@ -54,6 +54,10 @@
 
 `root-intel-2662` の `WindowServer` / `SkyLight` は macOS `26.6.2`（`25G83`）であるため、**`25G83__Mac14,2` の使用が必須**です。macOS `15.6`（`24G90__Mac14,2`）を混在させると `SkyLight`/`Dock` の Mach MIG エラー `-303 MIG_BAD_ID`・`-304 MIG_BAD_ARGUMENTS`（`!cgsConnection`）で停止します。
 
+> **AVX1 と AVX2 における OS バージョン互換性の違い（重要）**
+> - **AVX1 のみ対応の CPU**（Ivy Bridge など）：ユーザーランドで安定稼働する macOS バージョンは**ごく限られたバージョンのみ**です（本リポジトリで検証済みなのは `26.6.2` / `25G83` で、`ikernel_avx1_cpufamily`・非 AVX2 版 `maclator`・非 AVX2 版 `Chromium.app` が必須）。
+> - **AVX2 対応の x86_64 CPU**（Haswell 以降）：**AVX1 パッチ不要**で**複数の x86_64 macOS バージョン**をユーザー空間でそのまま実行できると見込まれます。AVX2 ホストでの実測・滑らかさの比較は今後 LAN 内で追加検証予定です。
+
 ---
 
 ## 2. 6 つの根本原因と修正まとめ

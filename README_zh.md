@@ -54,6 +54,10 @@
 
 **不可妥協之鐵則**：因 `root-intel-2662` 內部的 `WindowServer` / `SkyLight` 為 macOS `26.6.2`（`25G83`），**必須搭配 `25G83__Mac14,2`**。若混用 macOS `15.6`（`24G90__Mac14,2`），會立刻觸發 `SkyLight` / `Dock` Mach MIG 錯誤 `-303 MIG_BAD_ID` 與 `-304 MIG_BAD_ARGUMENTS`（`!cgsConnection`）而卡死。
 
+> **AVX1 與 AVX2 之 OS 版本相容性差異（重要說明）**
+> - **僅支援 AVX1 之舊世代 CPU**（如 Ivy Bridge）：僅有**極少數特定版本的 macOS 用戶態**能成功開機並穩定運行（本倉庫實測驗證為 `26.6.2` / `25G83`，且必須搭配 `ikernel_avx1_cpufamily`、無 AVX2 版 `maclator` 與無 AVX2 版 `Chromium.app`）。
+> - **支援 AVX2 之 x86_64 CPU**（Haswell 以上）：預期可於用戶態**免套用 AVX1 補丁**直接跑通**多種 x86_64 macOS 版本**（使用原版 `apfelkern` 與標準 `maclator` 編譯產物即可）。後續將在局域網進一步實測 AVX2 宿主之流暢度與幀率表現。
+
 ---
 
 ## 2. 六大根因與修復總表

@@ -54,6 +54,10 @@
 
 **Critical constraint**: Because `root-intel-2662` runs macOS `26.6.2` (`25G83`) `WindowServer` / `SkyLight`, **you must use `25G83__Mac14,2`**. Mixing macOS `15.6` (`24G90__Mac14,2`) triggers `SkyLight` / `Dock` Mach MIG errors `-303 MIG_BAD_ID` and `-304 MIG_BAD_ARGUMENTS` (`!cgsConnection`), hanging before a window ever opens.
 
+> **AVX1 vs AVX2 CPU Compatibility (Important)**
+> - **AVX1-only CPUs** (e.g. Ivy Bridge): Only a **very limited set of macOS userland versions** can boot and run reliably (this repository's verified build is `26.6.2` / `25G83` with `ikernel_avx1_cpufamily`, non-AVX2 `maclator`, and non-AVX2 `Chromium.app`).
+> - **AVX2-capable x86_64 CPUs** (Haswell and newer): Expected to run **multiple x86_64 macOS userland versions without AVX1 patches** (standard upstream `apfelkern` + standard `maclator` builds). Further LAN benchmarking on AVX2 hosts for smoothness and frame pacing is planned as a follow-up test.
+
 ---
 
 ## 2. The Six Root-Cause Fixes Summary
