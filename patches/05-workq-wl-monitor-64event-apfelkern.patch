@@ -1,0 +1,41 @@
+--- a/crates/maclator/src/workq.rs
++++ b/crates/maclator/src/workq.rs
+@@ -853,6 +853,9 @@
+ }
+ 
+ pub fn wlog(msg: String) {
++    if std::env::var_os("MACLATOR_WL_STDERR").is_some() {
++        eprintln!("wl| {msg}");
++    }
+     let mut l = WLOG.lock().unwrap();
+     if l.len() >= 600 {
+         l.pop_front();
+@@ -913,9 +916,9 @@
+ /// servicer, bind a worker to it.
+ fn wl_monitor() {
+     let mon = WL_MON_KQ.load(Ordering::SeqCst);
+-    let mut buf = [0u8; 72 * 8];
++    let mut buf = [0u8; 72 * 64];
+     loop {
+-        let r = kevent_qos(mon, 0, 0, buf.as_mut_ptr() as u64, 8, 0, 0, 0);
++        let r = kevent_qos(mon, 0, 0, buf.as_mut_ptr() as u64, 64, 0, 0, 0);
+         if r.carry || r.rax == 0 {
+             std::thread::sleep(std::time::Duration::from_millis(2));
+             continue;
+@@ -950,7 +953,7 @@
+             }
+         }
+         if !scheduled_any {
+-            std::thread::sleep(std::time::Duration::from_millis(5));
++            std::thread::sleep(std::time::Duration::from_millis(if ev_dispatch_broken() { 25 } else { 5 }));
+         }
+     }
+ }
+@@ -1000,6 +1003,7 @@
+     }
+     wl.needs_service = false;
+     if n == 0 {
++        if wlog_enabled() { wlog(format!("schedule_empty wl{:x}: kq={} tr={}/{}", wl_id & 0xffffff, wl.kq, wl.thread_request.is_some(), wl.tr_active)); }
+         IDLE.lock().unwrap().push(w);
+         if wl.kq >= 0 {
+             watch_wl_kq(wl.kq, wl_id, false);

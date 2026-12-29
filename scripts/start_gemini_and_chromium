@@ -1,0 +1,46 @@
+#!/bin/sh
+OUT=/tmp/gem_v4.log
+rm -f "$OUT" /tmp/gem_v4.pid /tmp/chr_v4.log
+security unlock-keychain -p "" ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 || true
+security set-keychain-settings ~/Library/Keychains/login.keychain-db >/dev/null 2>&1 || true
+defaults write com.apple.universalaccess reduceTransparency -bool true >/dev/null 2>&1 || true
+defaults write com.apple.universalaccess reduceMotion -bool true >/dev/null 2>&1 || true
+defaults write -g NSConvolutionOverride1 -float 0.01 >/dev/null 2>&1 || true
+defaults write -g NSConvolutionOverride2 -float 0.01 >/dev/null 2>&1 || true
+defaults write -g NSAutoFillHeuristicControllerEnabled -bool false >/dev/null 2>&1 || true
+defaults write -g NSViewRenderAnimationDuration -float 0.0 >/dev/null 2>&1 || true
+defaults write -g NSSplitViewItemSidebarDefaultsToFloatingAppearance -bool NO >/dev/null 2>&1 || true
+defaults write -g NSMenuEnableActionImages -bool NO >/dev/null 2>&1 || true
+
+# Start Chromium.real only if needed (--with-chromium or no saved user* OAuth dir yet)
+NEED_CHR=0
+[ "$1" = "--with-chromium" ] && NEED_CHR=1
+ls -d "$HOME/Library/Application Support/local.maclator.gemini-arm64/Data/user"[0-9]* >/dev/null 2>&1 || NEED_CHR=1
+if [ "$NEED_CHR" = "1" ] && ! pgrep -x Chromium.real >/dev/null 2>&1; then
+  /opt/maclator/apps/Chromium.app/Contents/MacOS/Chromium.real \
+    --no-sandbox --disable-gpu --disable-dev-shm-usage \
+    --no-first-run --no-default-browser-check --password-store=basic \
+    https://accounts.google.com >/tmp/chr_v4.log 2>&1 &
+  sleep 4
+fi
+
+export MACLATOR_MAIN_BASE=0x540000000
+export MACLATOR_FIX_LIBMALLOC=1
+if [ -f /opt/maclator/bin/libnoglass.dylib ]; then
+  export DYLD_INSERT_LIBRARIES=/opt/maclator/bin/libnoglass.dylib
+fi
+for try in 1 2 3 4 5; do
+  echo "=== TRY $try ===" > "$OUT"
+  "/opt/maclator/apps/Gemini (ARM64).app/Contents/MacOS/maclator_gemini_v4" \
+    --no-gpu --sysroot /opt/maclator-sysroot/25G83__Mac14,2 \
+    /opt/maclator/apps/Gemini.app/Contents/MacOS/Gemini >> "$OUT" 2>&1 &
+  PID=$!
+  echo $PID > /tmp/gem_v4.pid
+  sleep 10
+  if kill -0 $PID 2>/dev/null; then
+    echo "ALIVE on try $try PID=$PID" >> "$OUT"
+    exit 0
+  fi
+done
+echo "FAILED 5 tries" >> "$OUT"
+exit 1

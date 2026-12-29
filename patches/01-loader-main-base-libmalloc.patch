@@ -1,0 +1,15 @@
+--- a/crates/maclator/src/loader.rs
++++ b/crates/maclator/src/loader.rs
+@@ -127,7 +127,11 @@
+         format!("executable_file=0x{:x},0x{:x}", edev, eino),
+         format!("dyld_file=0x{:x},0x{:x}", ddev, dino),
+         format!("stack_guard=0x{:x}", rnd[1] & !0xff),
+-        format!("malloc_entropy=0x{:x},0x{:x}", rnd[2], rnd[3]),
++        if std::env::var_os("MACLATOR_FIX_LIBMALLOC").is_some() {
++            format!("malloc_entropy=0x{:x},0x{:x}", rnd[2], 0x2dfu64)
++        } else {
++            format!("malloc_entropy=0x{:x},0x{:x}", rnd[2], rnd[3])
++        },
+         "arm64e_abi=os".to_string(),
+         format!("th_port=0x{:x}", unsafe { libc::mach_thread_self() }),
+     ];

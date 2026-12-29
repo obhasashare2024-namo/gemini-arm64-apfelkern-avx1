@@ -1,0 +1,13 @@
+build/
+*.o
+*.dylib
+*.app/
+*.dmg
+*.ipsw
+dyld_shared_cache*
+root-intel-*
+persist_darwin/
+.DS_Store
+*.log
+*.bak*
+__pycache__/

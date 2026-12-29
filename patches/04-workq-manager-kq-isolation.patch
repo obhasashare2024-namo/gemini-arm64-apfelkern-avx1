@@ -1,0 +1,676 @@
+--- a/crates/maclator/src/workq.rs
++++ b/crates/maclator/src/workq.rs
+@@ -53,14 +53,20 @@
+ const KEVENT_FLAG_PARKING: u64 = 0x800;
+ 
+ const EVFILT_READ: i16 = -1;
++const EVFILT_MACHPORT: i16 = -8;
+ const EVFILT_WORKLOOP: i16 = -17;
+ const EVFILT_USER_: i16 = -10;
+ const EV_ADD: u16 = 0x1;
+ const EV_DELETE: u16 = 0x2;
+ const EV_ENABLE: u16 = 0x4;
+ const EV_DISPATCH: u16 = 0x80;
++const EV_UDATA_SPECIFIC: u16 = 0x0100;
+ const EV_ERROR: u16 = 0x4000;
+ 
++extern "C" {
++    fn mach_msg_destroy(msg: *mut u8);
++}
++
+ const NOTE_WL_THREAD_REQUEST: u32 = 0x1;
+ const NOTE_WL_SYNC_WAIT: u32 = 0x4;
+ const NOTE_WL_SYNC_WAKE: u32 = 0x8;
+@@ -323,30 +329,87 @@
+ // ---- single event-manager thread ----
+ 
+ /// libdispatch requires at most one event-manager thread at a time; the
+-/// kernel keeps the manager's events pending while one is bound. Events that
+-/// fire while the manager runs are held here and handed over when it parks.
++/// kernel keeps the manager's events pending while one is bound.
++///
++/// Primary fix: route manager-priority knotes to a dedicated `MGR_KQ` and only
++/// dequeue from `MGR_KQ` *after* acquiring the manager slot, so `EVFILT_MACHPORT`
++/// payloads never outlive their worker's `data_buf` and `EV_DELETE` while busy
++/// never leaves a dangling `udata`.
++///
++/// Defensive fallback: if a manager event ever fires on `WORKER_KQ`, copy its
++/// stack-data slice `[avail..WQ_KEVENT_DATA_SIZE]` into `DeferredManagerEv` and
++/// relocate `ext[0]` into the receiving worker's buffer on release.
++struct DeferredManagerEv {
++    ev: Kev,
++    payload: Vec<u8>,
++    orig_start: u64,
++    orig_end: u64,
++}
++
++impl DeferredManagerEv {
++    fn capture(ev: Kev, data_buf: u64, avail: u64) -> Self {
++        let orig_end = data_buf + WQ_KEVENT_DATA_SIZE;
++        let orig_start = data_buf + avail.min(WQ_KEVENT_DATA_SIZE);
++        let len = orig_end.saturating_sub(orig_start) as usize;
++        let payload = if len > 0 {
++            unsafe { std::slice::from_raw_parts(orig_start as *const u8, len).to_vec() }
++        } else {
++            Vec::new()
++        };
++        DeferredManagerEv { ev, payload, orig_start, orig_end }
++    }
++
++    fn relocate_into(&self, dst_top: u64) -> (Kev, usize) {
++        let mut ev = self.ev;
++        let len = self.payload.len();
++        if len > 0 {
++            let dst_start = dst_top - len as u64;
++            unsafe {
++                std::ptr::copy_nonoverlapping(self.payload.as_ptr(), dst_start as *mut u8, len);
++            }
++            if ev.filter == EVFILT_MACHPORT && ev.ext[0] >= self.orig_start && ev.ext[0] < self.orig_end {
++                ev.ext[0] = dst_start + (ev.ext[0] - self.orig_start);
++            }
++        }
++        (ev, len)
++    }
++    fn destroy_machport_if_needed(&self) {
++        if self.ev.filter == EVFILT_MACHPORT && self.ev.fflags == 0 {
++            let msg_len = (self.ev.ext[1] as u32) as usize;
++            if msg_len >= 24 && self.ev.ext[0] >= self.orig_start && self.ev.ext[0] < self.orig_end {
++                let off = (self.ev.ext[0] - self.orig_start) as usize;
++                if off.saturating_add(msg_len) <= self.payload.len() {
++                    let mut tmp = self.payload.clone();
++                    unsafe { mach_msg_destroy(tmp.as_mut_ptr().add(off)) };
++                }
++            }
++        }
++    }
++}
++
+ #[derive(Default)]
+ struct ManagerState {
+     active: bool,
+-    pending: Vec<Kev>,
++    pending: Vec<DeferredManagerEv>,
+ }
+ 
+ static MANAGER: Mutex<Option<ManagerState>> = Mutex::new(None);
++static MANAGER_CV: Condvar = Condvar::new();
+ 
+ thread_local! {
+     static IS_MANAGER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ 
+ /// Claim the manager slot for a new manager thread. Returns false when one is
+-/// already running (the event, if any, is queued for later).
+-fn claim_manager(ev: Option<Kev>) -> bool {
++/// already running (the event, if any, is queued with a copied payload snapshot).
++fn claim_manager(ev: Option<DeferredManagerEv>) -> bool {
+     let mut g = MANAGER.lock().unwrap();
+     let st = g.get_or_insert_with(ManagerState::default);
+     if st.active {
+-        if let Some(ev) = ev {
++        if let Some(dev) = ev {
+             // EV_CLEAR user events coalesce; other events are kept in order.
+-            if !st.pending.iter().any(|k| k.filter == ev.filter && k.ident == ev.ident && ev.filter == EVFILT_USER_) {
+-                st.pending.push(ev);
++            if !st.pending.iter().any(|k| k.ev.filter == dev.ev.filter && k.ev.ident == dev.ev.ident && dev.ev.filter == EVFILT_USER_) {
++                st.pending.push(dev);
+             }
+         }
+         return false;
+@@ -355,75 +418,362 @@
+     true
+ }
+ 
+-/// The manager thread is parking: release the slot and start a new manager
+-/// for any events that fired meanwhile.
++/// Purge deferred fallback events matching `(filter, ident, udata_key)` after
++/// a confirmed successful `EV_DELETE`, destroying any received Mach message rights.
++fn purge_deferred_manager(filter: i16, ident: u64, udata_specific: bool, udata: u64) {
++    let dropped: Vec<DeferredManagerEv> = {
++        let mut g = MANAGER.lock().unwrap();
++        let Some(st) = g.as_mut() else { return };
++        let mut keep = Vec::with_capacity(st.pending.len());
++        let mut drop_list = Vec::new();
++        for item in st.pending.drain(..) {
++            let matches = item.ev.filter == filter
++                && item.ev.ident == ident
++                && (!udata_specific || item.ev.udata == udata);
++            if matches {
++                drop_list.push(item);
++            } else {
++                keep.push(item);
++            }
++        }
++        st.pending = keep;
++        drop_list
++    };
++    for dev in dropped {
++        dev.destroy_machport_if_needed();
++    }
++}
++
++/// Wait until the manager slot is free and claim it atomically.
++fn wait_claim_manager() {
++    let mut g = MANAGER.lock().unwrap();
++    loop {
++        let st = g.get_or_insert_with(ManagerState::default);
++        if !st.active {
++            st.active = true;
++            return;
++        }
++        g = MANAGER_CV.wait(g).unwrap();
++    }
++}
++
++/// The manager thread is parking: release the slot, wake `mgr_monitor`, and
++/// flush any fallback deferred events captured from `WORKER_KQ`.
+ fn release_manager() {
+     let pending = {
+         let mut g = MANAGER.lock().unwrap();
+         let st = g.get_or_insert_with(ManagerState::default);
+-        st.active = false;
+-        std::mem::take(&mut st.pending)
++        if st.pending.is_empty() {
++            st.active = false;
++            MANAGER_CV.notify_all();
++            return;
++        }
++        let taken = std::mem::take(&mut st.pending);
++        // Keep active=true if we are immediately launching a fallback manager.
++        taken
+     };
+-    if pending.is_empty() {
++    let Some(w) = take_worker() else {
++        let mut g = MANAGER.lock().unwrap();
++        let st = g.get_or_insert_with(ManagerState::default);
++        st.active = false;
++        MANAGER_CV.notify_all();
+         return;
+-    }
+-    let Some(w) = take_worker() else { return };
+-    if !claim_manager(None) {
++    };
++    let list = w.kevent_list();
++    let n = pending.len().min(WQ_KEVENT_LIST_LEN as usize);
++    let mut cur_top = w.data_buf() + WQ_KEVENT_DATA_SIZE;
++    let buf_top = cur_top;
++    let mut delivered = 0usize;
++    for dev in pending.iter().take(n) {
++        let need = dev.payload.len() as u64;
++        if cur_top.saturating_sub(w.data_buf()) < need {
++            // Re-queue remaining events that do not fit in this worker's buffer.
++            let mut g = MANAGER.lock().unwrap();
++            let st = g.get_or_insert_with(ManagerState::default);
++            st.pending.extend(pending.into_iter().skip(delivered).map(|d| d));
++            break;
++        }
++        let (ev, used) = dev.relocate_into(cur_top);
++        cur_top -= used as u64;
++        verify_machport_bounds(&ev, cur_top, buf_top, "deferred-mgr");
++        unsafe { ev.write(list + delivered as u64 * KEV_SIZE) };
++        delivered += 1;
++    }
++    if delivered == 0 {
+         IDLE.lock().unwrap().push(w);
++        let mut g = MANAGER.lock().unwrap();
++        let st = g.get_or_insert_with(ManagerState::default);
++        st.active = false;
++        MANAGER_CV.notify_all();
+         return;
+     }
+-    let list = w.kevent_list();
+-    let n = pending.len().min(WQ_KEVENT_LIST_LEN as usize);
+-    for (i, k) in pending.iter().take(n).enumerate() {
+-        unsafe { k.write(list + i as u64 * KEV_SIZE) };
+-    }
+     let flags = flags_for(PP_EVENT_MANAGER) | WQ_FLAG_THREAD_KEVENT;
+-    let stack_top = w.data_buf() + WQ_KEVENT_DATA_SIZE;
+-    start_job(w, Job { flags, kevent_list: list, nevents: n as u64, stack_top, wl: None });
++    start_job(w, Job { flags, kevent_list: list, nevents: delivered as u64, stack_top: cur_top, wl: None });
+ }
+ 
+-// ---- the anonymous workq kqueue ----
+-
+-/// QoS/priority each knote on the workq kqueue was registered with, keyed by
+-/// (filter, ident). The host kernel does not hand the guest's pthread priority
+-/// (e.g. the event-manager flag) back on fired events, but the thread we start
+-/// for the event depends on it.
+-static ANON_QOS: Mutex<Option<HashMap<(i16, u64), i32>>> = Mutex::new(None);
+-
+-fn record_anon_qos(changes: u64, nchanges: u64) {
+-    let mut g = ANON_QOS.lock().unwrap();
+-    let m = g.get_or_insert_with(HashMap::new);
+-    for i in 0..nchanges {
+-        let ke = unsafe { Kev::read(changes + i * KEV_SIZE) };
+-        if ke.flags & EV_DELETE != 0 {
+-            m.remove(&(ke.filter, ke.ident));
+-        } else if ke.flags & EV_ADD != 0 {
+-            m.insert((ke.filter, ke.ident), ke.qos);
++fn verify_machport_bounds(ev: &Kev, stack_top: u64, buf_top: u64, path: &str) {
++    if ev.filter == EVFILT_MACHPORT && ev.fflags == 0 {
++        let msg_len = (ev.ext[1] as u32) as u64;
++        if msg_len != 0 {
++            let start = ev.ext[0];
++            let aux_len = (ev.ext[3] as u32) as u64;
++            let end = start.saturating_add(msg_len).saturating_add(aux_len);
++            if start < stack_top || end > buf_top {
++                eprintln!(
++                    "[workq] ERROR machport OOB ({path}): ident={:#x} ext0={:#x} ext1={:#x} ext3={:#x} stack_top={:#x} buf_top={:#x}",
++                    ev.ident, ev.ext[0], ev.ext[1], ev.ext[3], stack_top, buf_top
++                );
++            }
+         }
+     }
+ }
+ 
++// ---- the anonymous workq kqueues (worker_kq + mgr_kq) ----
++
++/// QoS/priority and routing class each knote on the workq kqueues was
++/// registered with, keyed by `(filter, ident, udata_key)` where `udata_key` is
++/// `udata` when `EV_UDATA_SPECIFIC` is set and `0` otherwise (matching XNU).
++#[derive(Clone, Copy, Debug)]
++struct AnonMeta {
++    qos: i32,
++    is_mgr: bool,
++    udata_specific: bool,
++    udata: u64,
++}
++
++static ANON_META: Mutex<Option<HashMap<(i16, u64, u64), AnonMeta>>> = Mutex::new(None);
++
++#[inline]
++fn anon_key(k: &Kev) -> (i16, u64, u64) {
++    let udata_key = if k.flags & EV_UDATA_SPECIFIC != 0 { k.udata } else { 0 };
++    (k.filter, k.ident, udata_key)
++}
++
+ fn restore_anon_qos(k: &mut Kev) {
+     if k.qos != 0 {
+         return;
+     }
+-    if let Some(q) = ANON_QOS.lock().unwrap().as_ref().and_then(|m| m.get(&(k.filter, k.ident)).copied()) {
+-        k.qos = q;
++    let g = ANON_META.lock().unwrap();
++    let Some(m) = g.as_ref() else { return };
++    if let Some(meta) = m.get(&anon_key(k)).or_else(|| m.get(&(k.filter, k.ident, 0))).copied() {
++        k.qos = meta.qos;
+     }
+ }
+ 
++/// Apply anonymous workq changelist entries serially under `ANON_META` so
++/// concurrent ADD/DELETE operations on the same knote cannot reorder across
++/// the split `WORKER_KQ`/`MGR_KQ`, metadata only commits on success, failed
++/// `EV_DELETE` (e.g. `EINPROGRESS`) preserves metadata, and deferred manager
++/// payloads are purged (with `mach_msg_destroy`) only after confirmed delete.
++fn apply_anon_changes(changes: u64, nchanges: u64, out: u64, nout: u64, want_err: bool) -> (u64, Option<hostsys::SysResult>) {
++    let (worker_kq, mgr_kq) = anon_kqs();
++    let mut nerr: u64 = 0;
++    let mut b = [0u8; 72];
++    let mut err_buf = [0u8; 72];
++    for i in 0..nchanges {
++        let ke = unsafe { Kev::read(changes + i * KEV_SIZE) };
++        let key = anon_key(&ke);
++        let is_delete = ke.flags & EV_DELETE != 0;
++        let is_add = ke.flags & EV_ADD != 0;
++        let mut purge_after: Option<(i16, u64, bool, u64)> = None;
++        let mut fatal: Option<hostsys::SysResult> = None;
++
++        {
++            let mut g = ANON_META.lock().unwrap();
++            let m = g.get_or_insert_with(HashMap::new);
++            let prev = m.get(&key).copied();
++            let target_is_mgr = if is_delete {
++                prev.map(|p| p.is_mgr).unwrap_or((ke.qos as u32 as u64) & PP_EVENT_MANAGER != 0)
++            } else if is_add {
++                (ke.qos as u32 as u64) & PP_EVENT_MANAGER != 0
++            } else {
++                prev.map(|p| p.is_mgr).unwrap_or((ke.qos as u32 as u64) & PP_EVENT_MANAGER != 0)
++            };
++            let target_kq = if target_is_mgr { mgr_kq } else { worker_kq };
++
++            // Migrating an existing knote between kqueues: delete from old kq first
++            // using original udata/flags and abort migration if delete fails (e.g. EINPROGRESS).
++            let mut migration_err: Option<i64> = None;
++            if !is_delete {
++                if let Some(p) = prev {
++                    if p.is_mgr != target_is_mgr {
++                        let old_kq = if p.is_mgr { mgr_kq } else { worker_kq };
++                        let mut del_flags = EV_DELETE | EV_ENABLE;
++                        if p.udata_specific {
++                            del_flags |= EV_UDATA_SPECIFIC;
++                        }
++                        let del = Kev {
++                            ident: ke.ident,
++                            filter: ke.filter,
++                            flags: del_flags,
++                            udata: p.udata,
++                            ..Default::default()
++                        };
++                        unsafe { del.write(b.as_mut_ptr() as u64) };
++                        let dr = kevent_qos(
++                            old_kq,
++                            b.as_ptr() as u64,
++                            1,
++                            err_buf.as_mut_ptr() as u64,
++                            1,
++                            0,
++                            0,
++                            KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS,
++                        );
++                        let derr = if dr.carry {
++                            dr.rax as i64
++                        } else if dr.rax > 0 {
++                            let e = unsafe { Kev::read(err_buf.as_ptr() as u64) };
++                            if e.flags & EV_ERROR != 0 { e.data } else { 0 }
++                        } else {
++                            0
++                        };
++                        if derr != 0 && derr != libc::ENOENT as i64 {
++                            migration_err = Some(derr);
++                        }
++                    }
++                }
++            }
++
++            if let Some(derr) = migration_err {
++                if out != 0 && nerr < nout {
++                    let mut e = ke;
++                    e.flags |= EV_ERROR;
++                    e.data = derr;
++                    unsafe { e.write(out + nerr * KEV_SIZE) };
++                    nerr += 1;
++                } else {
++                    eprintln!("[workq] WARN: migration delete failed ident={:#x} filter={} err={}", ke.ident, ke.filter, derr);
++                }
++                continue;
++            }
++
++            unsafe { ke.write(b.as_mut_ptr() as u64) };
++            let r = kevent_qos(
++                target_kq,
++                b.as_ptr() as u64,
++                1,
++                err_buf.as_mut_ptr() as u64,
++                1,
++                0,
++                0,
++                KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS,
++            );
++
++            let (per_err, err_ev) = if r.carry {
++                (r.rax as i64, None)
++            } else if r.rax > 0 {
++                let e = unsafe { Kev::read(err_buf.as_ptr() as u64) };
++                (if e.flags & EV_ERROR != 0 { e.data } else { 0 }, Some(e))
++            } else {
++                (0, None)
++            };
++
++            if is_delete {
++                if per_err == 0 || per_err == libc::ENOENT as i64 {
++                    m.remove(&key);
++                    if per_err == 0 {
++                        purge_after = Some((ke.filter, ke.ident, ke.flags & EV_UDATA_SPECIFIC != 0, ke.udata));
++                    }
++                }
++            } else if per_err == 0 {
++                let qos = if is_add || ke.qos != 0 { ke.qos } else { prev.map(|p| p.qos).unwrap_or(0) };
++                m.insert(
++                    key,
++                    AnonMeta {
++                        qos,
++                        is_mgr: target_is_mgr,
++                        udata_specific: ke.flags & EV_UDATA_SPECIFIC != 0,
++                        udata: ke.udata,
++                    },
++                );
++            }
++
++            if per_err != 0 {
++                if out != 0 && nerr < nout {
++                    let mut e = err_ev.unwrap_or(ke);
++                    e.flags |= EV_ERROR;
++                    e.data = per_err;
++                    unsafe { e.write(out + nerr * KEV_SIZE) };
++                    nerr += 1;
++                } else if r.carry && !want_err {
++                    fatal = Some(r);
++                } else if per_err != libc::ENOENT as i64 && crate::syscalls::TRACE.load(Ordering::Relaxed) {
++                    eprintln!("[workq] anon change err ident={:#x} filter={} flags={:#x} err={}", ke.ident, ke.filter, ke.flags, per_err);
++                }
++            }
++        } // ANON_META dropped before calling purge_deferred_manager (MANAGER lock).
++
++        if let Some((flt, id, u_spec, udata)) = purge_after {
++            purge_deferred_manager(flt, id, u_spec, udata);
++        }
++        if fatal.is_some() {
++            return (nerr, fatal);
++        }
++    }
++    (nerr, None)
++}
++
+ static ANON_KQ: AtomicI32 = AtomicI32::new(-1);
++static MGR_KQ: AtomicI32 = AtomicI32::new(-1);
+ static ANON_MONITOR: Once = Once::new();
+ 
+-fn anon_kq() -> i32 {
++fn anon_kqs() -> (i32, i32) {
+     ANON_MONITOR.call_once(|| {
+         ANON_KQ.store(host_kqueue(), Ordering::SeqCst);
++        MGR_KQ.store(host_kqueue(), Ordering::SeqCst);
+         std::thread::Builder::new().name("maclator-workq".into()).spawn(anon_monitor).unwrap();
++        std::thread::Builder::new().name("maclator-workq-mgr".into()).spawn(mgr_monitor).unwrap();
+     });
+-    ANON_KQ.load(Ordering::SeqCst)
++    (ANON_KQ.load(Ordering::SeqCst), MGR_KQ.load(Ordering::SeqCst))
+ }
+ 
+-/// Deliver each event fired on the workq kqueue to a worker thread.
++fn anon_kq() -> i32 {
++    anon_kqs().0
++}
++
++/// Wait on `MGR_KQ` readiness via `poll()` (without dequeuing), claim the
++/// single event-manager slot, then dequeue directly into the fresh worker's
++/// stack-data buffer. Zero stale `ext[0]` pointers, zero dangling `udata`.
++fn mgr_monitor() {
++    let kq = MGR_KQ.load(Ordering::SeqCst);
++    loop {
++        let mut pfd = libc::pollfd { fd: kq, events: libc::POLLIN, revents: 0 };
++        let pr = unsafe { libc::poll(&mut pfd, 1, -1) };
++        if pr <= 0 {
++            std::thread::sleep(std::time::Duration::from_millis(2));
++            continue;
++        }
++        wait_claim_manager();
++        let Some(w) = take_worker() else {
++            release_manager();
++            std::thread::sleep(std::time::Duration::from_millis(10));
++            continue;
++        };
++        let list = w.kevent_list();
++        let mut avail: u64 = WQ_KEVENT_DATA_SIZE;
++        let r = kevent_qos(kq, 0, 0, list, 1, w.data_buf(), &mut avail as *mut u64 as u64, KEVENT_FLAG_STACK_DATA | KEVENT_FLAG_IMMEDIATE);
++        if r.carry || r.rax == 0 {
++            IDLE.lock().unwrap().push(w);
++            release_manager();
++            std::thread::sleep(std::time::Duration::from_millis(2));
++            continue;
++        }
++        let mut ev = unsafe { Kev::read(list) };
++        restore_anon_qos(&mut ev);
++        unsafe { ev.write(list) };
++        let qos = ev.qos as u32 as u64;
++        let flags = flags_for(qos | PP_EVENT_MANAGER) | WQ_FLAG_THREAD_KEVENT;
++        let stack_top = w.data_buf() + avail;
++        verify_machport_bounds(&ev, stack_top, w.kevent_list(), "mgr");
++        if crate::syscalls::TRACE.load(Ordering::Relaxed) {
++            eprintln!("[workq] mgr event ident={:#x} filter={} flags={:#x} qos={:#x} fflags={:#x} data={:#x} udata={:#x} -> thread flags={:#x} n={}", ev.ident, ev.filter, ev.flags, ev.qos, ev.fflags, ev.data, ev.udata, flags, r.rax);
++        }
++        start_job(w, Job { flags, kevent_list: list, nevents: r.rax, stack_top, wl: None });
++    }
++}
++
++/// Deliver each event fired on the worker kqueue to a worker thread.
+ fn anon_monitor() {
+     let kq = ANON_KQ.load(Ordering::SeqCst);
+     loop {
+@@ -449,13 +799,18 @@
+             eprintln!("[workq] anon event ident={:#x} filter={} flags={:#x} qos={:#x} fflags={:#x} data={:#x} udata={:#x} -> thread flags={:#x} n={}", k.ident, k.filter, k.flags, k.qos, k.fflags, k.data, k.udata, flags, r.rax);
+         }
+         let stack_top = w.data_buf() + avail;
+-        if flags & WQ_FLAG_THREAD_EVENT_MANAGER != 0 && !claim_manager(Some(ev)) {
+-            IDLE.lock().unwrap().push(w);
+-            if ev_dispatch_broken() {
+-                std::thread::sleep(std::time::Duration::from_millis(2));
+-            }
+-            continue;
++        if flags & WQ_FLAG_THREAD_EVENT_MANAGER != 0 {
++            eprintln!("[workq] WARN: manager event on worker_kq ident={:#x} filter={} qos={:#x}; capturing payload snapshot", ev.ident, ev.filter, ev.qos);
++            let dev = DeferredManagerEv::capture(ev, w.data_buf(), avail);
++            if !claim_manager(Some(dev)) {
++                IDLE.lock().unwrap().push(w);
++                if ev_dispatch_broken() {
++                    std::thread::sleep(std::time::Duration::from_millis(2));
++                }
++                continue;
++            }
+         }
++        verify_machport_bounds(&ev, stack_top, w.kevent_list(), "worker");
+         start_job(w, Job { flags, kevent_list: list, nevents: r.rax, stack_top, wl: None });
+     }
+ }
+@@ -843,13 +1198,25 @@
+             if flags & KEVENT_FLAG_WORKQ == 0 {
+                 return None;
+             }
+-            record_anon_qos(args[1], args[2]);
+-            let mut a = *args;
+-            a[0] = anon_kq() as u64;
+-            a[7] = flags & !(KEVENT_FLAG_WORKQ | KEVENT_FLAG_PARKING);
+-            if a[4] == 0 {
+-                a[7] |= KEVENT_FLAG_IMMEDIATE;
++            let (worker_kq, mgr_kq) = anon_kqs();
++            let clean_flags = flags & !(KEVENT_FLAG_WORKQ | KEVENT_FLAG_PARKING);
++            let want_err = clean_flags & KEVENT_FLAG_ERROR_EVENTS != 0;
++            let (nerr, fatal) = if args[1] != 0 && (args[2] as i64) > 0 {
++                apply_anon_changes(args[1], args[2], args[3], args[4], want_err)
++            } else {
++                (0, None)
++            };
++            if let Some(r) = fatal {
++                return Some(r);
+             }
++            if want_err || nerr > 0 || args[4] == 0 {
++                return Some(hostsys::SysResult { rax: nerr, rdx: 0, carry: false });
++            }
++            let mut a = *args;
++            a[0] = if IS_MANAGER.with(|m| m.get()) { mgr_kq } else { worker_kq } as u64;
++            a[1] = 0;
++            a[2] = 0;
++            a[7] = clean_flags;
+             Some(hostsys::unix(SYS_KEVENT_QOS, &a))
+         }
+         SYS_KEVENT_ID => Some(kevent_id(args)),
+@@ -882,11 +1249,9 @@
+         }
+         WQOPS_THREAD_KEVENT_RETURN | WQOPS_THREAD_RETURN => {
+             if a[0] == WQOPS_THREAD_KEVENT_RETURN && a[1] != 0 && (a[2] as i64) > 0 {
+-                let kq = anon_kq();
+-                record_anon_qos(a[1], a[2]);
+                 let scaled = crate::commpage::scale_kev_qos_changes(a[1], a[2]);
+                 let ch_ptr = scaled.as_ref().map(|v| v.as_ptr() as u64).unwrap_or(a[1]);
+-                kevent_qos(kq, ch_ptr, a[2], 0, 0, 0, 0, KEVENT_FLAG_IMMEDIATE);
++                let _ = apply_anon_changes(ch_ptr, a[2], 0, 0, false);
+             }
+             park();
+             Ok(0)
+@@ -968,6 +1333,86 @@
+             assert_eq!(requested_thread_count(&[WQOPS_QUEUE_REQTHREADS, 0, count, 0, 0, 0, 0, 0]), Err(libc::EINVAL as u64));
+         }
+     }
++
++    #[test]
++    fn deferred_manager_ev_relocates_machport_ext0() {
++        let mut src = vec![0u8; WQ_KEVENT_DATA_SIZE as usize];
++        let mut dst = vec![0u8; WQ_KEVENT_DATA_SIZE as usize];
++        let src_base = src.as_mut_ptr() as u64;
++        let dst_top = dst.as_mut_ptr() as u64 + WQ_KEVENT_DATA_SIZE;
++        let used = 0x120u64;
++        let avail = WQ_KEVENT_DATA_SIZE - used;
++        let hdr_off = 0x24u64;
++        let orig_hdr = src_base + avail + hdr_off;
++        // Write fake msgh_local_port = 0x1234 at hdr + 12.
++        unsafe {
++            let p = (orig_hdr + 12) as *mut u32;
++            p.write_unaligned(0x1234);
++        }
++        let ev = Kev {
++            ident: 0x42,
++            filter: EVFILT_MACHPORT,
++            ext: [orig_hdr, 0x80, 0xaa, 0x10],
++            ..Default::default()
++        };
++        let dev = DeferredManagerEv::capture(ev, src_base, avail);
++        // Clobber source buffer just like reusing worker w would.
++        src.fill(0);
++        let (reloc, copied) = dev.relocate_into(dst_top);
++        assert_eq!(copied, used as usize);
++        let expected_hdr = dst_top - used + hdr_off;
++        assert_eq!(reloc.ext[0], expected_hdr);
++        assert_eq!(reloc.ext[1], 0x80);
++        assert_eq!(reloc.ext[2], 0xaa);
++        assert_eq!(reloc.ext[3], 0x10);
++        let port = unsafe { ((reloc.ext[0] + 12) as *const u32).read_unaligned() };
++        assert_eq!(port, 0x1234);
++    }
++
++    #[test]
++    fn poll_reports_kqueue_user_event_without_dequeuing() {
++        let kq = host_kqueue();
++        assert!(kq >= 0);
++        let mut pfd = libc::pollfd { fd: kq, events: libc::POLLIN, revents: 0 };
++        let empty = unsafe { libc::poll(&mut pfd, 1, 0) };
++        assert_eq!(empty, 0);
++
++        // NOTE_TRIGGER = 0x0100_0000
++        let ch = Kev {
++            ident: 1,
++            filter: EVFILT_USER_,
++            flags: EV_ADD | EV_ENABLE,
++            fflags: 0x0100_0000,
++            ..Default::default()
++        };
++        let mut b = [0u8; 72];
++        unsafe { ch.write(b.as_mut_ptr() as u64) };
++        let r = kevent_qos(kq, b.as_ptr() as u64, 1, 0, 0, 0, 0, KEVENT_FLAG_IMMEDIATE);
++        assert!(!r.carry);
++
++        pfd.revents = 0;
++        let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
++        assert!(ready > 0 && (pfd.revents & libc::POLLIN) != 0);
++
++        // Confirm event is still queued and not consumed by poll().
++        let mut out = [0u8; 72];
++        let r2 = kevent_qos(kq, 0, 0, out.as_mut_ptr() as u64, 1, 0, 0, KEVENT_FLAG_IMMEDIATE);
++        assert!(!r2.carry && r2.rax == 1);
++        let ev = unsafe { Kev::read(out.as_ptr() as u64) };
++        assert_eq!(ev.ident, 1);
++        assert_eq!(ev.filter, EVFILT_USER_);
++        unsafe { libc::close(kq) };
++    }
++
++    #[test]
++    fn anon_key_separates_udata_specific_knotes() {
++        let a = Kev { ident: 7, filter: EVFILT_MACHPORT, flags: EV_ADD | EV_UDATA_SPECIFIC, udata: 0x1111, ..Default::default() };
++        let b = Kev { ident: 7, filter: EVFILT_MACHPORT, flags: EV_ADD | EV_UDATA_SPECIFIC, udata: 0x2222, ..Default::default() };
++        let c = Kev { ident: 7, filter: EVFILT_MACHPORT, flags: EV_ADD, udata: 0x3333, ..Default::default() };
++        assert_ne!(anon_key(&a), anon_key(&b));
++        assert_ne!(anon_key(&a), anon_key(&c));
++        assert_eq!(anon_key(&c), (EVFILT_MACHPORT, 7, 0));
++    }
+ }
+ 
+ fn park() {

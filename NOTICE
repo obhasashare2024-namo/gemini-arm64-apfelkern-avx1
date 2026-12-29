@@ -1,0 +1,13 @@
+This repository contains independent configuration guides, patches, scripts, and runtime shims.
+It is NOT affiliated with or endorsed by Apple Inc. or Google LLC.
+Apple, macOS, Rosetta, Metal, and related names are trademarks of Apple Inc.
+Google, Gemini, and related names are trademarks of Google LLC.
+
+NO Apple or Google proprietary binaries (such as macOS rootfs, dyld_shared_cache, Chromium.app,
+or Gemini.app) are included in this repository or its release assets. Users must obtain their
+own copies from official sources in compliance with applicable software license terms.
+
+Upstream Projects & Credits:
+- Apfelkern (macOS x86_64 userland on Linux): https://github.com/m1ga/apfelkern
+- Maclator (MIT License, Copyright (c) 2026 Vihaan Nathan): https://github.com/linuxkid473/maclator
+- ipsw (for downloading macOS dyld_shared_cache): https://github.com/blacktop/ipsw

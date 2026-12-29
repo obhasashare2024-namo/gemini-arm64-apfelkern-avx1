@@ -1,0 +1,80 @@
+--- a/crates/maclator/src/aot.rs
++++ b/crates/maclator/src/aot.rs
+@@ -346,40 +346,64 @@
+         // A file left by an older translator is present but unusable. Rebuild
+         // it even when this run saw no blocks beyond the existing profile.
+         let aot_missing = !img.cached;
+-        if prof.len() != before || (aot_missing && (!prof.is_empty() || !img.entries.is_empty())) {
++        let added = prof.len().saturating_sub(before);
++        if added > 0 || (aot_missing && (!prof.is_empty() || !img.entries.is_empty())) {
+             let mut buf = Vec::with_capacity(prof.len() * 8);
+             for pc in &prof {
+                 buf.extend_from_slice(&pc.to_le_bytes());
+             }
+             let _ = std::fs::write(&path, buf);
+-            rebuild.push((img.clone(), prof));
++            // Avoid rewriting hundreds of MB of cached .aot for tiny deltas.
++            let min_new = std::env::var("MACLATOR_AOT_MIN_NEW")
++                .ok()
++                .and_then(|v| v.parse::<usize>().ok())
++                .unwrap_or(512);
++            if aot_missing || added >= min_new {
++                rebuild.push((img.clone(), prof));
++            }
+         }
+     }
+     if rebuild.is_empty() || std::env::var_os("MACLATOR_NO_AOT_BUILD").is_some() {
+         return;
+     }
+     let sync = std::env::var_os("MACLATOR_AOT_SYNC").is_some();
+-    // Fork: the child still has the guest's memory mapped, so it can read
+-    // the code it needs to translate.
+-    let pid = if sync { 0 } else { unsafe { libc::fork() } };
+-    if pid != 0 {
++    if sync {
++        for (img, prof) in rebuild {
++            let _ = build(&img, &prof);
++        }
+         return;
+     }
+-    if !sync {
+-        unsafe {
+-            libc::setsid();
+-            let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
++    // Double-fork: the grandchild still has the guest's memory mapped and is
++    // reparented to PID 1 so we never leave a <defunct> zombie child.
++    let pid = unsafe { libc::fork() };
++    if pid > 0 {
++        let mut status: libc::c_int = 0;
++        unsafe { libc::waitpid(pid, &mut status, 0) };
++        return;
++    }
++    if pid < 0 {
++        return;
++    }
++    let pid2 = unsafe { libc::fork() };
++    if pid2 != 0 {
++        unsafe { libc::_exit(0) };
++    }
++    unsafe {
++        libc::setsid();
++        let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
++        if null >= 0 {
+             libc::dup2(null, 0);
+             libc::dup2(null, 1);
+             libc::dup2(null, 2);
++            if null > 2 {
++                libc::close(null);
++            }
+         }
+     }
+     for (img, prof) in rebuild {
+         let _ = build(&img, &prof);
+     }
+-    if !sync {
+-        unsafe { libc::_exit(0) };
+-    }
++    unsafe { libc::_exit(0) };
+ }
+ 
+ /// Collect block starts reachable from `entries` via direct branches.
